@@ -1,0 +1,42 @@
+# smartunlock の設定。~/.config/smartunlock/config に置く。
+# 環境変数 SMARTUNLOCK_<KEY> でも上書きできる。
+
+# スマホのアドレス（`bluetoothctl devices Paired` か、スマホの 設定 → デバイス情報 → Bluetooth アドレス）
+DEVICE=
+
+#ADAPTER=hci0
+
+# probe: 数秒おきにスマホへ認証付きで一瞬接続して応答を見る。ペアリングだけで使える
+# classic: クラシック接続（A2DP など）の有無（と取れれば RSSI）で判定する
+# ble: LE 広告の RSSI で判定する。スマホと LE で bond して IRK を持っている必要がある
+#MODE=probe
+
+# probe: 呼びかけの間隔（秒）
+#PROBE_INTERVAL=5
+
+# classic: 接続状態を見る間隔と、切断中に再接続を試す間隔（秒）
+#POLL_INTERVAL=2
+#RECONNECT_INTERVAL=10
+
+# classic: 接続中の RSSI を読むコマンド。CAP_NET_ADMIN が要る（README 参照）。
+# 読めなければ接続の有無だけで判定する。空にすると読みにいかない
+#RSSI_CMD=btmgmt --index {index} conn-info -t bredr {addr}
+
+# RSSI（dBm）のしきい値。RSSI が読めるときだけ効く。`smartunlock run -n -v` で実測して調整する。
+# NEAR 以上で「近い」、FAR 未満で「遠い」。その間は状態を変えない。
+#NEAR_RSSI=-65
+#FAR_RSSI=-80
+
+# この秒数スマホが見えなければ（classic なら切断が続けば）「遠い」とみなす
+# 空なら probe=20, classic=10, ble=30
+#AWAY_TIMEOUT=
+
+# RSSI の指数移動平均の係数（大きいほど反応が速く、ぶれやすい）
+#RSSI_ALPHA=0.3
+
+#LOCK_CMD=dms ipc call lock lock
+#UNLOCK_CMD=dms ipc call lock unlock
+#IS_LOCKED_CMD=dms ipc call lock isLocked
+
+# 0 にすると近づいても解除しない（ロックだけ）
+#UNLOCK=1

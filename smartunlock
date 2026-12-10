@@ -1,0 +1,434 @@
+#!/usr/bin/python3
+"""smartunlock - Bluetooth でスマホの在席を検出して画面をロック／解除する。
+
+BlueZ の D-Bus API だけを使う（依存: python-dbus, python-gobject）。
+
+MODE=probe: ペアリング済みスマホに数秒おきに L2CAP(SDP) で一瞬接続して応答を見る。
+  ペアリングの鍵で認証（BT_SECURITY_MEDIUM）するのでアドレス偽装では通らない。
+  プロファイル（A2DP など）は繋がない。
+MODE=classic: ペアリング済みスマホとのクラシック(BR/EDR)接続を見る。
+  接続中は「近い」、切れたら「遠い」。切れている間は定期的に再接続を試す。
+  btmgmt で接続中の RSSI が読めるなら（CAP_NET_ADMIN が要る）しきい値も効く。
+MODE=ble: LE スキャンで広告の RSSI を見る。スマホと LE で bond して
+  IRK を持っている必要がある（RPA を BlueZ が解決するため）。
+"""
+
+import argparse
+import os
+import re
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+import dbus
+import dbus.mainloop.glib
+from gi.repository import GLib
+
+BLUEZ = "org.bluez"
+ADAPTER_IF = "org.bluez.Adapter1"
+DEVICE_IF = "org.bluez.Device1"
+PROPS_IF = "org.freedesktop.DBus.Properties"
+OM_IF = "org.freedesktop.DBus.ObjectManager"
+
+DEFAULTS = {
+    "DEVICE": "",                 # スマホの identity アドレス (bluetoothctl devices Paired)
+    "ADAPTER": "hci0",
+    "MODE": "probe",              # probe | classic | ble
+    "PROBE_INTERVAL": "5",        # probe: 呼びかけの間隔（秒）
+    "POLL_INTERVAL": "2",         # classic: 接続状態と RSSI を見る間隔（秒）
+    "RECONNECT_INTERVAL": "10",   # classic: 切断中に再接続を試す間隔（秒）
+    "RSSI_CMD": "btmgmt --index {index} conn-info -t bredr {addr}",  # classic: 空なら RSSI を読まない
+    "NEAR_RSSI": "-65",           # これ以上なら「近い」
+    "FAR_RSSI": "-80",            # これ未満なら「遠い」（NEAR とのヒステリシス）
+    "AWAY_TIMEOUT": "",           # この秒数見えなければ「遠い」（空なら probe=20, classic=10, ble=30）
+    "RSSI_ALPHA": "0.3",          # RSSI の指数移動平均の係数
+    "LOCK_CMD": "dms ipc call lock lock",
+    "UNLOCK_CMD": "dms ipc call lock unlock",
+    "IS_LOCKED_CMD": "dms ipc call lock isLocked",
+    "UNLOCK": "1",                # 0 にするとロックだけ行う
+}
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def load_config(path):
+    conf = dict(DEFAULTS)
+    if path and os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                conf[k.strip()] = v
+    for k in DEFAULTS:
+        if "SMARTUNLOCK_" + k in os.environ:
+            conf[k] = os.environ["SMARTUNLOCK_" + k]
+    if not conf["AWAY_TIMEOUT"]:
+        conf["AWAY_TIMEOUT"] = {"ble": "30", "classic": "10"}.get(conf["MODE"], "20")
+    return conf
+
+
+def dev_path(adapter, addr):
+    return "/org/bluez/%s/dev_%s" % (adapter, addr.upper().replace(":", "_"))
+
+
+class Scanner:
+    """LE スキャンを維持して RSSI 更新をコールバックに流す。"""
+
+    def __init__(self, bus, adapter, on_rssi):
+        self.bus = bus
+        self.adapter_path = "/org/bluez/" + adapter
+        self.on_rssi = on_rssi
+        self.adapter = dbus.Interface(bus.get_object(BLUEZ, self.adapter_path), ADAPTER_IF)
+        bus.add_signal_receiver(
+            self._props_changed, dbus_interface=PROPS_IF, signal_name="PropertiesChanged",
+            arg0=DEVICE_IF, path_keyword="path")
+        bus.add_signal_receiver(
+            self._iface_added, dbus_interface=OM_IF, signal_name="InterfacesAdded")
+
+    def start(self):
+        self.adapter.SetDiscoveryFilter(
+            {"Transport": "le", "DuplicateData": dbus.Boolean(True)})
+        self._ensure()
+        # 他のクライアントやアダプタのリセットでスキャンが止まっても戻す
+        GLib.timeout_add_seconds(15, self._ensure)
+
+    def _ensure(self):
+        try:
+            props = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), PROPS_IF)
+            if not props.Get(ADAPTER_IF, "Powered"):
+                return True
+            self.adapter.StartDiscovery()
+        except dbus.DBusException as e:
+            if "InProgress" not in e.get_dbus_name() and "AlreadyExists" not in str(e):
+                log("StartDiscovery:", e.get_dbus_message())
+        return True
+
+    def stop(self):
+        try:
+            self.adapter.StopDiscovery()
+        except dbus.DBusException:
+            pass
+
+    def _props_changed(self, iface, changed, invalidated, path=None):
+        if "RSSI" in changed and path.startswith(self.adapter_path + "/"):
+            self.on_rssi(str(path), int(changed["RSSI"]), None)
+
+    def _iface_added(self, path, ifaces):
+        d = ifaces.get(DEVICE_IF)
+        if d and "RSSI" in d and str(path).startswith(self.adapter_path + "/"):
+            self.on_rssi(str(path), int(d["RSSI"]), d)
+
+
+class ClassicMonitor:
+    """クラシック接続の有無（と取れれば RSSI）をコールバックに流す。"""
+
+    CONNECTED = 0  # RSSI が読めないときに「接続中」として渡す値（常に近い扱い）
+
+    def __init__(self, bus, conf, on_rssi):
+        self.path = dev_path(conf["ADAPTER"], conf["DEVICE"])
+        self.on_rssi = on_rssi
+        obj = bus.get_object(BLUEZ, self.path)
+        self.dev = dbus.Interface(obj, DEVICE_IF)
+        self.props = dbus.Interface(obj, PROPS_IF)
+        self.poll_interval = int(conf["POLL_INTERVAL"])
+        self.reconnect_interval = float(conf["RECONNECT_INTERVAL"])
+        index = re.sub(r"\D", "", conf["ADAPTER"]) or "0"
+        rc = conf["RSSI_CMD"].strip()
+        self.rssi_cmd = rc.format(index=index, addr=conf["DEVICE"].upper()) if rc else None
+        self.last_try = 0.0
+        self.connecting = False
+        self.was_connected = None
+
+    def start(self):
+        if self.rssi_cmd and self.read_rssi() is None:
+            log("RSSI が読めないので接続の有無だけで判定する（%s）" % self.rssi_cmd)
+            self.rssi_cmd = None
+        self.poll()
+        GLib.timeout_add_seconds(self.poll_interval, self.poll)
+
+    def stop(self):
+        pass
+
+    def read_rssi(self):
+        rc, out = run_cmd(self.rssi_cmd, quiet=True)
+        m = re.search(r"RSSI\s+(-?\d+)", out)
+        return int(m.group(1)) if rc == 0 and m else None
+
+    def poll(self):
+        try:
+            connected = bool(self.props.Get(DEVICE_IF, "Connected"))
+        except dbus.DBusException as e:
+            log("Connected の取得に失敗:", e.get_dbus_message())
+            return True
+        if connected != self.was_connected:
+            log("connected" if connected else "disconnected")
+            self.was_connected = connected
+        if connected:
+            rssi = self.read_rssi() if self.rssi_cmd else None
+            self.on_rssi(self.path, self.CONNECTED if rssi is None else rssi, None)
+        elif not self.connecting and time.monotonic() - self.last_try >= self.reconnect_interval:
+            self.last_try = time.monotonic()
+            self.connecting = True
+            self.dev.Connect(reply_handler=self._done, error_handler=self._done, timeout=30)
+        return True
+
+    def _done(self, *_):
+        self.connecting = False
+
+
+class ProbeMonitor:
+    """数秒おきに認証付きで L2CAP 接続を試し、成功したらコールバックに流す。"""
+
+    SOL_BLUETOOTH = 274
+    BT_SECURITY = 4
+    BT_SECURITY_MEDIUM = 2  # ペアリング済みのリンクキーでの認証と暗号化を要求する
+    SDP_PSM = 1
+    PRESENT = 0  # 成功時に渡す値（常に近い扱い）
+
+    def __init__(self, bus, conf, on_rssi):
+        self.path = dev_path(conf["ADAPTER"], conf["DEVICE"])
+        self.addr = conf["DEVICE"].upper()
+        self.on_rssi = on_rssi
+        self.interval = float(conf["PROBE_INTERVAL"])
+        self.busy = False
+        self.last_err = "init"
+
+    def start(self):
+        self.poll()
+        GLib.timeout_add(int(self.interval * 1000), self.poll)
+
+    def stop(self):
+        pass
+
+    def poll(self):
+        if not self.busy:
+            self.busy = True
+            threading.Thread(target=self._probe, daemon=True).start()
+        return True
+
+    def _probe(self):
+        err = None
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+        try:
+            s.setsockopt(self.SOL_BLUETOOTH, self.BT_SECURITY,
+                         struct.pack("BB", self.BT_SECURITY_MEDIUM, 0))
+            s.settimeout(10)
+            s.connect((self.addr, self.SDP_PSM))
+        except OSError as e:
+            err = e.strerror or str(e)
+        finally:
+            s.close()
+        GLib.idle_add(self._done, err)
+
+    def _done(self, err):
+        self.busy = False
+        if err != self.last_err:
+            log("probe: " + ("ok" if err is None else err))
+            self.last_err = err
+        if err is None:
+            self.on_rssi(self.path, self.PRESENT, None)
+        return False
+
+
+def run_cmd(cmd, quiet=False):
+    try:
+        r = subprocess.run(shlex.split(cmd), capture_output=True, text=True, timeout=10)
+        return r.returncode, r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        if not quiet:
+            log("command failed:", cmd, e)
+        return 1, ""
+
+
+class Presence:
+    NEAR, FAR, UNKNOWN = "near", "far", "unknown"
+
+    def __init__(self, conf, dry_run=False):
+        self.c = conf
+        self.dry = dry_run
+        self.target = dev_path(conf["ADAPTER"], conf["DEVICE"])
+        self.near_rssi = int(conf["NEAR_RSSI"])
+        self.far_rssi = int(conf["FAR_RSSI"])
+        self.timeout = float(conf["AWAY_TIMEOUT"])
+        self.alpha = float(conf["RSSI_ALPHA"])
+        self.ema = None
+        self.last_seen = None
+        self.started = time.monotonic()
+        self.state = self.UNKNOWN
+
+    def on_rssi(self, path, rssi, _props):
+        if path != self.target:
+            return
+        self.last_seen = time.monotonic()
+        self.ema = rssi if self.ema is None else self.alpha * rssi + (1 - self.alpha) * self.ema
+
+    def judge(self):
+        now = time.monotonic()
+        if self.last_seen is None or now - self.last_seen > self.timeout:
+            # 起動直後は AWAY_TIMEOUT だけ待ってから「いない」と判断する
+            if now - self.started > self.timeout:
+                return self.FAR
+            return self.UNKNOWN
+        if self.ema >= self.near_rssi:
+            return self.NEAR
+        if self.ema < self.far_rssi:
+            return self.FAR
+        return self.state  # ヒステリシス帯: 現状維持
+
+    def tick(self):
+        new = self.judge()
+        if new != self.state:
+            age = "-" if self.last_seen is None else "%.0fs" % (time.monotonic() - self.last_seen)
+            ema = "-" if self.ema is None else "%.1f" % self.ema
+            log("%s -> %s (rssi=%s, last_seen=%s ago)" % (self.state, new, ema, age))
+            old, self.state = self.state, new
+            # エッジでだけ動く: 手動ロックやアイドルロックは在席中でも解除しない
+            if new == self.FAR:
+                self.lock()
+            elif new == self.NEAR and old == self.FAR and self.c["UNLOCK"] == "1":
+                self.unlock()
+        return True
+
+    def is_locked(self):
+        rc, out = run_cmd(self.c["IS_LOCKED_CMD"])
+        return rc == 0 and out.lower() in ("true", "1", "yes")
+
+    def lock(self):
+        if self.is_locked():
+            return
+        log("lock" + (" (dry-run)" if self.dry else ""))
+        if not self.dry:
+            run_cmd(self.c["LOCK_CMD"])
+
+    def unlock(self):
+        if not self.is_locked():
+            return
+        log("unlock" + (" (dry-run)" if self.dry else ""))
+        if not self.dry:
+            run_cmd(self.c["UNLOCK_CMD"])
+
+
+def cmd_scan(bus, conf, args):
+    """見えているデバイスと RSSI を一覧表示する（対象選びとしきい値調整用）。"""
+    seen = {}
+
+    def info(path):
+        try:
+            p = dbus.Interface(bus.get_object(BLUEZ, path), PROPS_IF).GetAll(DEVICE_IF)
+            return str(p.get("Address", "?")), str(p.get("Alias", "")), bool(p.get("Paired", False))
+        except dbus.DBusException:
+            return "?", "", False
+
+    def on_rssi(path, rssi, _):
+        s = seen.setdefault(path, {"rssi": [], "info": info(path)})
+        s["rssi"] = (s["rssi"] + [rssi])[-10:]
+        s["t"] = time.monotonic()
+
+    sc = Scanner(bus, conf["ADAPTER"], on_rssi)
+    sc.start()
+    target = dev_path(conf["ADAPTER"], conf["DEVICE"]) if conf["DEVICE"] else None
+
+    def show():
+        rows = []
+        now = time.monotonic()
+        for path, s in seen.items():
+            if now - s["t"] > 10:
+                continue
+            addr, alias, paired = s["info"]
+            if args.paired and not paired:
+                continue
+            avg = sum(s["rssi"]) / len(s["rssi"])
+            mark = "*" if path == target else ("P" if paired else " ")
+            rows.append((avg, "%s %s %5.1f dBm  %-24s %s" % (mark, addr, avg, alias[:24], s["rssi"][-1])))
+        print("\033[2J\033[H%s  (* = 対象, P = ペアリング済み, Ctrl-C で終了)" % time.strftime("%H:%M:%S"))
+        for _, line in sorted(rows, reverse=True):
+            print(line)
+        return True
+
+    GLib.timeout_add_seconds(1, show)
+    return sc
+
+
+def cmd_run(bus, conf, args):
+    if not conf["DEVICE"]:
+        sys.exit("DEVICE が未設定。~/.config/smartunlock/config に DEVICE=XX:XX:... を書いて")
+    if conf["MODE"] not in ("probe", "classic", "ble"):
+        sys.exit("MODE は probe, classic, ble のどれか")
+    p = Presence(conf, dry_run=args.dry_run)
+    if conf["MODE"] == "probe":
+        sc = ProbeMonitor(bus, conf, p.on_rssi)
+    elif conf["MODE"] == "classic":
+        sc = ClassicMonitor(bus, conf, p.on_rssi)
+    else:
+        sc = Scanner(bus, conf["ADAPTER"], p.on_rssi)
+    om = dbus.Interface(bus.get_object(BLUEZ, "/"), OM_IF)
+    objs = om.GetManagedObjects()
+    dev = objs.get(dbus.ObjectPath(p.target), {}).get(DEVICE_IF)
+    if dev is None:
+        log("warning: %s が BlueZ にない（ペアリングした？）" % conf["DEVICE"])
+        if conf["MODE"] != "ble":
+            sys.exit("%s モードはペアリング済みのデバイスが必要" % conf["MODE"])
+    elif not dev.get("Paired"):
+        log("warning: %s はペアリングされていない" % conf["DEVICE"])
+    log("watching %s (%s) mode=%s near>=%d far<%d timeout=%ss%s" % (
+        conf["DEVICE"], dev.get("Alias", "?") if dev else "?", conf["MODE"], p.near_rssi, p.far_rssi,
+        conf["AWAY_TIMEOUT"], " dry-run" if args.dry_run else ""))
+    if args.verbose:
+        orig = p.on_rssi
+
+        def verbose(path, rssi, props):
+            orig(path, rssi, props)
+            if path == p.target:
+                log("rssi=%d ema=%.1f state=%s" % (rssi, p.ema, p.state))
+        sc.on_rssi = verbose
+    sc.start()
+    GLib.timeout_add_seconds(1, p.tick)
+    return sc
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="smartunlock")
+    ap.add_argument("-c", "--config", default=os.path.join(
+        os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "smartunlock", "config"))
+    sub = ap.add_subparsers(dest="cmd")
+    r = sub.add_parser("run", help="在席を監視してロック／解除する（デフォルト）")
+    r.add_argument("-n", "--dry-run", action="store_true", help="ロック／解除コマンドを実行しない")
+    r.add_argument("-v", "--verbose", action="store_true", help="受信した RSSI を全部表示")
+    s = sub.add_parser("scan", help="見えている BLE デバイスと RSSI を表示")
+    s.add_argument("-p", "--paired", action="store_true", help="ペアリング済みだけ表示")
+    args = ap.parse_args()
+    if args.cmd is None:
+        args = ap.parse_args(["run"] + sys.argv[1:])
+
+    conf = load_config(args.config)
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    sc = (cmd_scan if args.cmd == "scan" else cmd_run)(bus, conf, args)
+
+    loop = GLib.MainLoop()
+    try:
+        from gi.repository import GLibUnix
+        signal_add = GLibUnix.signal_add
+    except ImportError:
+        signal_add = GLib.unix_signal_add
+    for sig in (2, 15):
+        signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
+    try:
+        loop.run()
+    finally:
+        sc.stop()
+
+
+if __name__ == "__main__":
+    main()

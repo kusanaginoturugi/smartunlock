@@ -1,0 +1,13 @@
+[Unit]
+Description=Lock/unlock the screen by phone Bluetooth presence
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/smartunlock run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
